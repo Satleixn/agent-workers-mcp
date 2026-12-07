@@ -31,7 +31,7 @@ After getting a result, Claude should verify it by running code or reading the s
 
 - **Shared skills**: `~/.claude/skills` is the one place for skills Claude and Gemini share. Every call copies those folders (except lead-only `lead-*` ones) into the temporary directory's `.agents/skills/`, so Gemini sees them all and reads the ones it judges relevant. Your own agy plugins and skills are not used (see section 4).
 - **`skills`**: the shared skills Claude suggests for this task, passed with their paths, so manual-only skills (`disable-model-invocation`) work too. Gemini may reject a suggestion or use other skills, and reports which it read, rejected and would add.
-- **`structured`**: the answer is JSON matching `review_schema.json`: `summary`, `findings` (each with `severity`, `location`, `claim`, `evidence`, `confidence`, optional `suggestion`), `skills_used`, `rejected_suggestions`, `suggested_skills`. In a `base` review the schema also requires `coverage` (each with `path`, `status` and, for a skipped file, `reason`). Claude uses it for reviews it verifies item by item.
+- **`structured`**: the answer is JSON matching `review_schema.json`: `summary`, `findings` (each with `severity`, `location`, `claim`, `evidence`, `confidence`, optional `suggestion` and `quote`), `skills_used`, `rejected_suggestions`, `suggested_skills`. In a `base` review the schema also requires `coverage` (each with `path`, `status` and, for a skipped file, `reason`). `quote` is a verbatim snippet of the code concerned: the tool looks it up in the material Gemini had (the files sent, the files it read, `DIFF.patch` and the prompt), adds `quotes=F/T` to the result's first line (findings whose quote was found / findings) and `QUOTE-UNMATCHED` when a quote was found nowhere, and lists under it the quotes found at other lines, outside the cited files, only in lines the change removed or nowhere, and the findings without one. Claude uses it for reviews it verifies item by item.
 - **`proposal`**: instead of reviewing, Gemini drafts its own independent plan, as JSON matching `proposal_schema.json`: `summary`, `assumptions`, `decisions` (each with `topic`, `choice`, `rationale`, `evidence`, `alternatives`, `confidence`), `steps`, `risks`, `open_questions` and the three skills fields. It implies `structured`. Claude briefs it with the requirement and the code only, never its own plan, writes its own plan first, then compares the two decision by decision.
 - **Review loop**: the `lead-gemini-review` skill (installed into `~/.claude/skills` by `install.py`) tells Claude when to ask for a plan or diff review or an independent proposal, how to brief it, how to verify the findings and how to run a re-review.
 
@@ -46,7 +46,7 @@ After getting a result, Claude should verify it by running code or reading the s
 | 4 | `gemini-4-neon-medium` (default) | Reviewing a single function or module |
 | 5 | `gemini-4-neon-high` | Cross-file review, architecture review |
 | 6 | `gemini-4-neon-xhigh` | Correctness arguments for maths and statistics; Claude should tell you before using it |
-| Fallback | `gemini-4-argon-high` | Stands in for tiers 5 and 6 when the Gemini pool runs low (Argon has its own quota) |
+| Not ranked | `gemini-4-carbon-low` / `-medium` / `-high` | Replaced Argon in agy (2026-12). It shares the Gemini pool with Neon and has not been compared with it yet, so Claude uses it only when you name it |
 
 ## 2. Command-line use (without Claude)
 
@@ -72,13 +72,13 @@ After getting a result, Claude should verify it by running code or reading the s
 <repo>\.venv\Scripts\python <repo>\ask_gemini.py --quota
 ```
 
-The answer goes to stdout; usage, the call id, any actions the guard hook refused and, in a structured `base` review, the coverage check go to stderr. `--file` and `--skill` can be given several times; `--structured` asks for the JSON review result, `--proposal` for Gemini's own plan as JSON. `--timeout` sets the time limit in seconds: the default of 540 keeps a foreground run under the 10-minute limit of Claude's shell tool; for long reviews start the script in the background with `--timeout 3600`. DeepSeek also takes `--system "..."` and `--json` (asks for a JSON reply).
+The answer goes to stdout; usage, the call id, any actions the guard hook refused and, in a structured `base` review, the coverage check and, in a structured review, the quote check go to stderr. `--file` and `--skill` can be given several times; `--structured` asks for the JSON review result, `--proposal` for Gemini's own plan as JSON. `--timeout` sets the time limit in seconds: the default of 540 keeps a foreground run under the 10-minute limit of Claude's shell tool; for long reviews start the script in the background with `--timeout 3600`. DeepSeek also takes `--system "..."` and `--json` (asks for a JSON reply).
 
 ## 3. Inspecting the raw inputs and outputs
 
 Every call that is **actually sent** (successful or not) adds one line to `<repo>\logs\YYYY-MM.jsonl`: the prompt as sent, file fingerprints (path, size, sha256), the full answer or error, usage and elapsed time.
 
-- Gemini calls also record `agy_transcript` (agy's own full record, including its thinking and every step), `tool_calls` (the guard's decision on each action agy tried, including which `SKILL.md` files Gemini read), `repo` in repo mode, `base`, `merge_base`, `diff` (size and sha256) and `diff_excluded` (files left out) when `base` is set, `coverage` (the coverage check of a structured `base` review), `quota_check`, `skills_suggested`, `structured`, `proposal` and `isolated`.
+- Gemini calls also record `agy_transcript` (agy's own full record, including its thinking and every step), `tool_calls` (the guard's decision on each action agy tried, including which `SKILL.md` files Gemini read), `repo` in repo mode, `base`, `merge_base`, `diff` (size and sha256) and `diff_excluded` (files left out) when `base` is set, `coverage` (the coverage check of a structured `base` review), `quotes` (the quote check of a structured review), `quota_check`, `skills_suggested`, `structured`, `proposal` and `isolated`.
 - DeepSeek calls also record the thinking text `reasoning` and whether the call fell in peak hours (`peak`).
 
 The first line of an MCP result ends with `id=…`. To look a call up by id:
@@ -103,9 +103,9 @@ $id = 'paste the id here'; Get-ChildItem -LiteralPath '<repo>\logs' -Filter '*.j
 
 ## 5. Cost, quota and time
 
-- **Gemini** uses subscription quota only. Neon and Hydrogen share one pool (a weekly and a five-hour allowance); Argon has a separate weekly pool. Every call carries about 11k tokens of fixed agent overhead (about 24k before agy got its own home and stopped loading your plugins' skill lists).
-  - Before each call the code checks the quota of the model's pool (cached for 60 s; checking spends no quota). If any bucket in the pool is below 10% the call is refused and Claude does the work itself. If the Gemini five-hour bucket is below 25%, neon-high and xhigh are refused and the error suggests argon-high (separate quota) or neon-medium. If the quota check itself fails, the call goes ahead. Calls refused for quota are not logged.
-  - The time limit per call is set by this tool (agy has none by default): 1 hour through MCP; on the command line 9 minutes by default (under the 10-minute limit of Claude's shell tool), up to 1 hour with `--timeout 3600` when run in the background. Repository reviews on neon-high or xhigh have taken up to about 15 minutes, and a dropped connection can cost agy several more minutes before it retries. With neon-high, xhigh or argon still keep each call under about 150KB.
+- **Gemini** uses subscription quota only. Neon, Hydrogen and Carbon share one pool (a weekly and a five-hour allowance). Every call carries about 11k tokens of fixed agent overhead (about 24k before agy got its own home and stopped loading your plugins' skill lists).
+  - Before each call the code checks the quota of the model's pool (cached for 60 s; checking spends no quota). If any bucket in the pool is below 10% the call is refused and Claude does the work itself. If the Gemini five-hour bucket is below 25%, neon-high and xhigh are refused and the error suggests neon-medium. If the quota check itself fails, the call goes ahead. Calls refused for quota are not logged.
+  - The time limit per call is set by this tool (agy has none by default): 1 hour through MCP; on the command line 9 minutes by default (under the 10-minute limit of Claude's shell tool), up to 1 hour with `--timeout 3600` when run in the background. Repository reviews on neon-high or xhigh have taken up to about 15 minutes, and a dropped connection can cost agy several more minutes before it retries. With neon-high or xhigh still keep each call under about 150KB.
   - The quota check runs `agy /quota` with its own 60-second limit and does not wait for a call already in progress.
   - Pressing Esc in Claude stops agy at once, so no more quota is spent.
 - **DeepSeek** is billed per token, and thinking tokens are billed as output. DeepSeek charges double on weekdays 01:00–04:00 and 06:00–10:00 UTC; calls in those hours have `PEAK-2x-price` at the end of the result's first line. DeepSeek's website has the current prices.
@@ -130,6 +130,7 @@ $id = 'paste the id here'; Get-ChildItem -LiteralPath '<repo>\logs' -Filter '*.j
 | `unknown or lead-only skill(s)` | The name is not a folder with a `SKILL.md` in `~/.claude/skills`, or starts with `lead-`; the error lists the shared skills |
 | The result's first line has `JSON-INVALID` | A `structured` answer did not parse; the raw text follows. If the log's `tool_calls` shows a denied `finish`, the running server predates this version, so restart Claude |
 | The result's first line has `COVERAGE-GAP` | In a `base` review, Gemini did not account for some changed files, skipped some without a reason, claimed to have reviewed an untracked file it never read, or the change list was cut at 5,000 files. The `coverage:` lines under the first line name the files (or count those cut from the list); Claude reviews them itself or sends them in a follow-up call |
+| The result's first line has `QUOTE-UNMATCHED` | A finding's `quote` was found nowhere in the material Gemini had: the code it describes may not exist, or Gemini paraphrased or shortened the quote. The `quotes:` lines under the first line name the finding; Claude checks it first and rejects it only if it cannot find the code either |
 | A file is refused with "looks like a … key" | Check the line number in the error to see whether it is a real key. A real key: move it out of the code and rotate it. A false positive: send only the other files, or let Claude read it |
 | `DEEPSEEK_API_KEY is not set` | Set it as a user environment variable, then restart Claude |
 | DeepSeek returns 401 | The key is wrong or no longer valid |

@@ -13,7 +13,8 @@
           "claim": {"type": "string", "description": "The problem, in one or two sentences."},
           "evidence": {"type": "string", "description": "What in the material shows it; a triggering input where possible."},
           "suggestion": {"type": "string"},
-          "confidence": {"type": "string", "enum": ["high", "medium", "low"]}
+          "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+          "quote": {"type": "string", "description": "One to five consecutive lines the finding is about, copied exactly from the file in location: no line numbers, +/- markers or ellipses. Omit it only for something absent."}
         },
         "required": ["severity", "location", "claim", "evidence", "confidence"]
       }

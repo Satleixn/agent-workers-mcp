@@ -31,7 +31,7 @@ Claude 拿到结果后应当自己跑代码或查原文核验，并说明哪些�
 
 - **共享 skill**：`~/.claude/skills` 是 Claude 和 Gemini 共用 skill 的唯一来源。每次调用都把其中的目录（`lead-*` 这类只给主脑用的除外）复制到临时目录的 `.agents/skills/`，Gemini 能看到全部，自己判断读哪些。你自己 agy 里的插件和 skill 不会被用到（见第 4 节）。
 - **`skills`**：Claude 为本次任务建议的共享 skill，连同路径一起给出，所以手动 skill（`disable-model-invocation`）也能用。Gemini 可以驳回建议或改用别的 skill，并报告读了哪些、驳回了哪些、建议增加哪些。
-- **`structured`**：回答是符合 `review_schema.json` 的 JSON，包括 `summary`、`findings`（每条含 `severity`、`location`、`claim`、`evidence`、`confidence`，可选 `suggestion`）、`skills_used`、`rejected_suggestions`、`suggested_skills`。`base` 审查的 schema 还要求填写 `coverage`（每条含 `path`、`status`，跳过的文件再加 `reason`）。Claude 需要逐条核实的审查都用它。
+- **`structured`**：回答是符合 `review_schema.json` 的 JSON，包括 `summary`、`findings`（每条含 `severity`、`location`、`claim`、`evidence`、`confidence`，可选 `suggestion` 和 `quote`）、`skills_used`、`rejected_suggestions`、`suggested_skills`。`base` 审查的 schema 还要求填写 `coverage`（每条含 `path`、`status`，跳过的文件再加 `reason`）。`quote` 是所指代码的逐字片段：工具会在 Gemini 拿到的材料（传入的文件、它读过的文件、`DIFF.patch` 和提示本身）里查找它，在结果第一行加上 `quotes=F/T`（引用找到的发现数 / 发现总数），有引用哪里都找不到时再加 `QUOTE-UNMATCHED`，并在下面列出引用出现在别的行、出现在所引文件之外、只出现在改动删掉的行里或哪里都找不到的发现，以及没给引用的发现。Claude 需要逐条核实的审查都用它。
 - **`proposal`**：Gemini 不做审查，而是自己独立出一份方案，回答是符合 `proposal_schema.json` 的 JSON，包括 `summary`、`assumptions`、`decisions`（每条含 `topic`、`choice`、`rationale`、`evidence`、`alternatives`、`confidence`）、`steps`、`risks`、`open_questions`，以及三个 skills 字段。它隐含 `structured`。Claude 只给它需求和代码，不给自己的方案；Claude 先写好自己的方案，再按决策点和 Gemini 的方案逐条对比。
 - **审查循环**：`lead-gemini-review` skill（由 `install.py` 安装到 `~/.claude/skills`）告诉 Claude 什么时候做计划审、diff 审或独立方案、怎么写 brief、怎么核实发现、怎么复审。
 
@@ -46,7 +46,7 @@ Claude 拿到结果后应当自己跑代码或查原文核验，并说明哪些�
 | 4 | `gemini-4-neon-medium`（默认） | 审查单个函数或模块 |
 | 5 | `gemini-4-neon-high` | 跨文件审查、架构评审 |
 | 6 | `gemini-4-neon-xhigh` | 数学、统计方法的正确性论证；Claude 用之前应先告诉你 |
-| 备用 | `gemini-4-argon-high` | Gemini 池额度低时代替第 5、6 档（Argon 有独立额度） |
+| 未排档 | `gemini-4-carbon-low` / `-medium` / `-high` | agy 里取代了 Argon（2026-12）。它和 Neon 共用 Gemini 额度池，还没和 Neon 比较过，所以 Claude 只在你点名时用它 |
 
 ## 2. 命令行直接用（不经过 Claude）
 
@@ -72,13 +72,13 @@ Claude 拿到结果后应当自己跑代码或查原文核验，并说明哪些�
 <仓库>\.venv\Scripts\python <仓库>\ask_gemini.py --quota
 ```
 
-回答打印在 stdout；用量、调用 id、守门钩子拒绝了哪些操作，以及结构化 `base` 审查的覆盖率核对结果，打印在 stderr。`--file` 和 `--skill` 可以写多次；`--structured` 要求返回 JSON 审查结果，`--proposal` 要求以 JSON 返回 Gemini 自己的方案。`--timeout` 设时间上限（秒）：默认 540，保证在前台运行时不超过 Claude Shell 工具的 10 分钟上限；长审查请放在后台运行，并加上 `--timeout 3600`。DeepSeek 另有 `--system "..."`、`--json`（要求返回 JSON）。
+回答打印在 stdout；用量、调用 id、守门钩子拒绝了哪些操作，结构化 `base` 审查的覆盖率核对结果，以及结构化审查的引用核对结果，打印在 stderr。`--file` 和 `--skill` 可以写多次；`--structured` 要求返回 JSON 审查结果，`--proposal` 要求以 JSON 返回 Gemini 自己的方案。`--timeout` 设时间上限（秒）：默认 540，保证在前台运行时不超过 Claude Shell 工具的 10 分钟上限；长审查请放在后台运行，并加上 `--timeout 3600`。DeepSeek 另有 `--system "..."`、`--json`（要求返回 JSON）。
 
 ## 3. 查看原始输入和输出
 
 每次**真正发出去**的调用（成功或失败）都在 `<仓库>\logs\YYYY-MM.jsonl` 里记一行：实际发出的提示词、文件指纹（路径、大小、sha256）、完整回答或错误、用量、耗时。
 
-- Gemini 另记 `agy_transcript`（agy 自己的完整记录，含思考过程和每一步操作）、`tool_calls`（钩子对 agy 每次操作的判定，也能看出 Gemini 读了哪些 `SKILL.md`）、读仓库模式下的 `repo`，设了 `base` 时的 `base`、`merge_base`、`diff`（大小和 sha256）和 `diff_excluded`（被排除的文件数），结构化 `base` 审查的覆盖率核对结果 `coverage`，额度检查结果 `quota_check`，以及 `skills_suggested`、`structured`、`proposal`、`isolated`。
+- Gemini 另记 `agy_transcript`（agy 自己的完整记录，含思考过程和每一步操作）、`tool_calls`（钩子对 agy 每次操作的判定，也能看出 Gemini 读了哪些 `SKILL.md`）、读仓库模式下的 `repo`，设了 `base` 时的 `base`、`merge_base`、`diff`（大小和 sha256）和 `diff_excluded`（被排除的文件数），结构化 `base` 审查的覆盖率核对结果 `coverage`，结构化审查的引用核对结果 `quotes`，额度检查结果 `quota_check`，以及 `skills_suggested`、`structured`、`proposal`、`isolated`。
 - DeepSeek 另记思考内容 `reasoning` 和是否在高峰时段 `peak`。
 
 MCP 结果第一行末尾有 `id=…`，按 id 查：
@@ -103,9 +103,9 @@ $id = '把 id 粘贴在这里'; Get-ChildItem -LiteralPath '<仓库>\logs' -Filt
 
 ## 5. 费用、额度和时间
 
-- **Gemini**：只用订阅额度。Neon、Hydrogen 共用一个池（周额度 + 5 小时额度），Argon 单独一个周额度池。每次调用固定约 1.1 万 token 的代理开销（agy 有了自己的 home、不再加载你那些插件的 skill 列表之前，约 2.4 万）。
-  - 每次调用前，代码会自动按模型所在的额度池查一次额度（结果缓存 60 秒，查额度不耗额度）：池里任何一项低于 10% 就拒绝调用，由 Claude 自己做；Gemini 5 小时额度低于 25% 时拒绝 neon-high 和 xhigh，报错里建议改用 argon-high（独立额度）或 neon-medium。查额度本身失败时照常调用。被额度拒绝的调用不记日志。
-  - 单次时间上限是本工具设的（agy 默认不限时）：MCP 调用 1 小时；命令行默认 9 分钟（低于 Claude 的 Shell 工具 10 分钟上限），在后台运行并加 `--timeout 3600` 时可以到 1 小时。用 neon-high、xhigh 读仓库审查用过约 15 分钟，网络断连时 agy 还可能多耗几分钟才重试。用 neon-high、xhigh、argon 时每次的材料仍然最好控制在 150KB 以内。
+- **Gemini**：只用订阅额度。Neon、Hydrogen、Carbon 共用一个池（周额度 + 5 小时额度）。每次调用固定约 1.1 万 token 的代理开销（agy 有了自己的 home、不再加载你那些插件的 skill 列表之前，约 2.4 万）。
+  - 每次调用前，代码会自动按模型所在的额度池查一次额度（结果缓存 60 秒，查额度不耗额度）：池里任何一项低于 10% 就拒绝调用，由 Claude 自己做；Gemini 5 小时额度低于 25% 时拒绝 neon-high 和 xhigh，报错里建议改用 neon-medium。查额度本身失败时照常调用。被额度拒绝的调用不记日志。
+  - 单次时间上限是本工具设的（agy 默认不限时）：MCP 调用 1 小时；命令行默认 9 分钟（低于 Claude 的 Shell 工具 10 分钟上限），在后台运行并加 `--timeout 3600` 时可以到 1 小时。用 neon-high、xhigh 读仓库审查用过约 15 分钟，网络断连时 agy 还可能多耗几分钟才重试。用 neon-high、xhigh 时每次的材料仍然最好控制在 150KB 以内。
   - 查额度用 `agy /quota`，有自己的 60 秒上限，不会等正在进行的调用。
   - 在 Claude 里按 Esc 会立即结束 agy，不再消耗额度。
 - **DeepSeek**：按 token 计费，思考 token 按输出计费。官方在工作日 01:00–04:00 和 06:00–10:00（UTC）收双倍价格，这段时间调用时结果第一行末尾会标 `PEAK-2x-price`。价格以 DeepSeek 官网为准。
@@ -130,6 +130,7 @@ $id = '把 id 粘贴在这里'; Get-ChildItem -LiteralPath '<仓库>\logs' -Filt
 | `unknown or lead-only skill(s)` | 这个名字在 `~/.claude/skills` 里不是带 `SKILL.md` 的目录，或者以 `lead-` 开头；报错里列出了可用的共享 skill |
 | 结果第一行有 `JSON-INVALID` | `structured` 的回答没能解析成 JSON，后面跟的是原始文本。如果日志的 `tool_calls` 里 `finish` 被拒，说明正在运行的还是旧版服务，重启 Claude |
 | 结果第一行有 `COVERAGE-GAP` | 在 `base` 审查中，Gemini 有改动文件没交代、跳过了却没写原因、声称审过某个未跟踪文件却从没读过，或者改动列表在 5000 个文件处被截断了。第一行下面的 `coverage:` 行列出了这些文件（被截断的部分只给出数量）；Claude 会自己审，或者再发一次调用专门审它们 |
+| 结果第一行有 `QUOTE-UNMATCHED` | 某条发现的 `quote` 在 Gemini 拿到的材料里哪里都找不到：它描述的代码可能不存在，也可能是 Gemini 转述或删减了引用。第一行下面的 `quotes:` 行列出了这条发现；Claude 会先核查它，只有自己也找不到那段代码时才驳回 |
 | 一个文件被 "looks like a … key" 拒绝 | 先看报错里的行号确认是不是真 Key。真 Key：从代码里移走并轮换；误报：只发其他文件，或者让 Claude 自己读 |
 | `DEEPSEEK_API_KEY is not set` | 设成用户级环境变量后重启 Claude |
 | DeepSeek 报 401 | Key 错误或已失效 |
