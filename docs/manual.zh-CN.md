@@ -25,13 +25,13 @@ Claude 拿到结果后应当自己跑代码或查原文核验，并说明哪些�
 
 - **`files`**：指定几个文件，复制进临时目录下的 `files/`（保留相对路径，与 agy 自己的 `.agents` 目录分开）。总量上限 700KB（约 20 万 token）。
 - **`repo`**：把整个仓库以只读方式挂进来（`--add-dir`），临时目录里放一份文件清单 `FILES.txt`（`git ls-files` 的结果，去掉密钥文件和依赖目录），agy 按清单自己挑着读。不受 700KB 上限限制，也不往仓库里写任何东西。
-- **`repo` + `base`**：审查一次改动。`base` 是一个 git 引用（`main`、`origin/main`）；改动的范围是从 `base` 与 `HEAD` 的合并基点到工作区，分支上的提交和尚未提交的修改都包括在内。临时目录里还会多出 `DIFF.patch`（diff 本身）和 `CHANGES.txt`（每个改动文件及其状态，新建且未跟踪的文件标 `?`）。两者都不含密钥文件和依赖目录。改名按"删除 + 新增"处理：旧名是密钥文件名的那一侧照样排除，新名则和其他文件一样按文件名和内容检查（与普通 `repo` 模式相同）。diff 要通过内容检查（第 4 节），并与 `files` 共用 700KB 上限。GitHub 上的 PR 需要先检出（例如在 worktree 里运行 `gh pr checkout`），再把那个检出目录作为 `repo`。`base` 不能与 `proposal` 同时使用。
+- **`repo` + `base`**：审查一次改动。`base` 是一个 git 引用（`main`、`origin/main`）；改动的范围是从 `base` 与 `HEAD` 的合并基点到工作区，分支上的提交和尚未提交的修改都包括在内。临时目录里还会多出 `DIFF.patch`（diff 本身）和 `CHANGES.txt`（每个改动文件及其状态，新建且未跟踪的文件标 `?`）。两者都不含密钥文件和依赖目录。改名按"删除 + 新增"处理：旧名是密钥文件名的那一侧照样排除，新名则和其他文件一样按文件名和内容检查（与普通 `repo` 模式相同）。diff 要通过内容检查（第 4 节），并与 `files` 共用 700KB 上限。GitHub 上的 PR 需要先检出（例如在 worktree 里运行 `gh pr checkout`），再把那个检出目录作为 `repo`。配合 `structured` 时，Gemini 必须在 `coverage` 字段里交代每个改动文件（已删除的除外）：审过了，或者跳过并写明原因。工具会对照 `CHANGES.txt` 核对；对于新建且未跟踪的文件（它们不在 diff 里），还会对照守门日志确认 Gemini 真的读过。核对结果写在结果第一行的 `coverage=R/E` 里，有文件没交代清楚时再加 `COVERAGE-GAP`。`base` 不能与 `proposal` 同时使用。
 
 ### Skill 与结构化结果
 
 - **共享 skill**：`~/.claude/skills` 是 Claude 和 Gemini 共用 skill 的唯一来源。每次调用都把其中的目录（`lead-*` 这类只给主脑用的除外）复制到临时目录的 `.agents/skills/`，Gemini 能看到全部，自己判断读哪些。你自己 agy 里的插件和 skill 不会被用到（见第 4 节）。
 - **`skills`**：Claude 为本次任务建议的共享 skill，连同路径一起给出，所以手动 skill（`disable-model-invocation`）也能用。Gemini 可以驳回建议或改用别的 skill，并报告读了哪些、驳回了哪些、建议增加哪些。
-- **`structured`**：回答是符合 `review_schema.json` 的 JSON，包括 `summary`、`findings`（每条含 `severity`、`location`、`claim`、`evidence`、`confidence`，可选 `suggestion`）、`skills_used`、`rejected_suggestions`、`suggested_skills`。Claude 需要逐条核实的审查都用它。
+- **`structured`**：回答是符合 `review_schema.json` 的 JSON，包括 `summary`、`findings`（每条含 `severity`、`location`、`claim`、`evidence`、`confidence`，可选 `suggestion`）、`skills_used`、`rejected_suggestions`、`suggested_skills`。`base` 审查的 schema 还要求填写 `coverage`（每条含 `path`、`status`，跳过的文件再加 `reason`）。Claude 需要逐条核实的审查都用它。
 - **`proposal`**：Gemini 不做审查，而是自己独立出一份方案，回答是符合 `proposal_schema.json` 的 JSON，包括 `summary`、`assumptions`、`decisions`（每条含 `topic`、`choice`、`rationale`、`evidence`、`alternatives`、`confidence`）、`steps`、`risks`、`open_questions`，以及三个 skills 字段。它隐含 `structured`。Claude 只给它需求和代码，不给自己的方案；Claude 先写好自己的方案，再按决策点和 Gemini 的方案逐条对比。
 - **审查循环**：`lead-gemini-review` skill（由 `install.py` 安装到 `~/.claude/skills`）告诉 Claude 什么时候做计划审、diff 审或独立方案、怎么写 brief、怎么核实发现、怎么复审。
 
@@ -72,13 +72,13 @@ Claude 拿到结果后应当自己跑代码或查原文核验，并说明哪些�
 <仓库>\.venv\Scripts\python <仓库>\ask_gemini.py --quota
 ```
 
-回答打印在 stdout；用量、调用 id、守门钩子拒绝了哪些操作打印在 stderr。`--file` 和 `--skill` 可以写多次；`--structured` 要求返回 JSON 审查结果，`--proposal` 要求以 JSON 返回 Gemini 自己的方案。`--timeout` 设时间上限（秒）：默认 540，保证在前台运行时不超过 Claude Shell 工具的 10 分钟上限；长审查请放在后台运行，并加上 `--timeout 3600`。DeepSeek 另有 `--system "..."`、`--json`（要求返回 JSON）。
+回答打印在 stdout；用量、调用 id、守门钩子拒绝了哪些操作，以及结构化 `base` 审查的覆盖率核对结果，打印在 stderr。`--file` 和 `--skill` 可以写多次；`--structured` 要求返回 JSON 审查结果，`--proposal` 要求以 JSON 返回 Gemini 自己的方案。`--timeout` 设时间上限（秒）：默认 540，保证在前台运行时不超过 Claude Shell 工具的 10 分钟上限；长审查请放在后台运行，并加上 `--timeout 3600`。DeepSeek 另有 `--system "..."`、`--json`（要求返回 JSON）。
 
 ## 3. 查看原始输入和输出
 
 每次**真正发出去**的调用（成功或失败）都在 `<仓库>\logs\YYYY-MM.jsonl` 里记一行：实际发出的提示词、文件指纹（路径、大小、sha256）、完整回答或错误、用量、耗时。
 
-- Gemini 另记 `agy_transcript`（agy 自己的完整记录，含思考过程和每一步操作）、`tool_calls`（钩子对 agy 每次操作的判定，也能看出 Gemini 读了哪些 `SKILL.md`）、读仓库模式下的 `repo`，设了 `base` 时的 `base`、`merge_base`、`diff`（大小和 sha256）和 `diff_excluded`（被排除的文件数），额度检查结果 `quota_check`，以及 `skills_suggested`、`structured`、`proposal`、`isolated`。
+- Gemini 另记 `agy_transcript`（agy 自己的完整记录，含思考过程和每一步操作）、`tool_calls`（钩子对 agy 每次操作的判定，也能看出 Gemini 读了哪些 `SKILL.md`）、读仓库模式下的 `repo`，设了 `base` 时的 `base`、`merge_base`、`diff`（大小和 sha256）和 `diff_excluded`（被排除的文件数），结构化 `base` 审查的覆盖率核对结果 `coverage`，额度检查结果 `quota_check`，以及 `skills_suggested`、`structured`、`proposal`、`isolated`。
 - DeepSeek 另记思考内容 `reasoning` 和是否在高峰时段 `peak`。
 
 MCP 结果第一行末尾有 `id=…`，按 id 查：
@@ -129,6 +129,7 @@ $id = '把 id 粘贴在这里'; Get-ChildItem -LiteralPath '<仓库>\logs' -Filt
 | 结果第一行有 `NOT-ISOLATED` | agy 没用上它的私有 home（可能是 agy 更新后改了 `--gemini_dir`），你自己的 agy 插件和 `GEMINI.md` 可能生效了。查 `agy --help`，并看 `~/.gemini/antigravity-cli/log` 下最新的日志里实际用的数据目录 |
 | `unknown or lead-only skill(s)` | 这个名字在 `~/.claude/skills` 里不是带 `SKILL.md` 的目录，或者以 `lead-` 开头；报错里列出了可用的共享 skill |
 | 结果第一行有 `JSON-INVALID` | `structured` 的回答没能解析成 JSON，后面跟的是原始文本。如果日志的 `tool_calls` 里 `finish` 被拒，说明正在运行的还是旧版服务，重启 Claude |
+| 结果第一行有 `COVERAGE-GAP` | 在 `base` 审查中，Gemini 有改动文件没交代、跳过了却没写原因、声称审过某个未跟踪文件却从没读过，或者改动列表在 5000 个文件处被截断了。第一行下面的 `coverage:` 行列出了这些文件（被截断的部分只给出数量）；Claude 会自己审，或者再发一次调用专门审它们 |
 | 一个文件被 "looks like a … key" 拒绝 | 先看报错里的行号确认是不是真 Key。真 Key：从代码里移走并轮换；误报：只发其他文件，或者让 Claude 自己读 |
 | `DEEPSEEK_API_KEY is not set` | 设成用户级环境变量后重启 Claude |
 | DeepSeek 报 401 | Key 错误或已失效 |

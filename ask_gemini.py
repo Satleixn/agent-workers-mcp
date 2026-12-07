@@ -8,7 +8,9 @@ other tool. Two ways to give it material:
   repo   a repository is mounted read-only with --add-dir and agy picks what to read from FILES.txt, a list of the
          repository's files; nothing is written into the repository.
          With `base` (a git ref), the call reviews a change instead: the diff from the merge base of `base` and HEAD
-         to the working tree goes into the workspace as DIFF.patch, and CHANGES.txt lists the changed files.
+         to the working tree goes into the workspace as DIFF.patch, and CHANGES.txt lists the changed files. With
+         `structured`, Gemini must account for every changed file in a `coverage` field, which is checked against
+         CHANGES.txt and the files it read (see _coverage).
 
 Isolation: agy runs with its own home (AGY_HOME, passed with --gemini_dir), so the user's agy plugins, skills and
 GEMINI.md never reach a review; that home's GEMINI.md is reviewer_rules.md. The shared skills (SKILLS_DIR, minus
@@ -38,6 +40,7 @@ import contextlib
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -101,8 +104,28 @@ DIFF_NOTE = (
     "line as status, tab, path relative to the repository (D = deleted: do not read it; ? = new and untracked: not in "
     "the diff, read it in full). {excluded}Review the change: read the changed files and the code they call or that "
     "calls them; report problems in unchanged code only where the change exposes or relies on them. Cite repository "
-    "paths with line numbers in the new version.\n"
+    "paths with line numbers in the new version.{coverage}\n"
 )
+COVERAGE_TEXT = (
+    " In `coverage`, give one entry per file in CHANGES.txt except deleted ones (D): `reviewed` once you have given "
+    "that file its own pass (for a `?` file, that means reading it), or `skipped` with the reason. Reviewing one file "
+    "does not cover its counterparts (interface and implementation, header, configuration, translations), and a file "
+    "being small or secondary is not a reason to skip it."
+)
+# Added to review_schema.json, as a required field, for a structured `base` review only (see _coverage).
+COVERAGE_SCHEMA = {
+    "type": "array",
+    "description": "One entry per file in CHANGES.txt except deleted ones (D).",
+    "items": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "As listed in CHANGES.txt."},
+            "status": {"type": "string", "enum": ["reviewed", "skipped"]},
+            "reason": {"type": "string", "description": "Why the file was skipped."},
+        },
+        "required": ["path", "status"],
+    },
+}
 DIFF_PATCH_TEXT = ("DIFF.patch in your working directory is `git diff` from {base} (merge base {sha}) to the "
                    "repository's working tree, committed and uncommitted changes together.")
 NO_PATCH_TEXT = "The change from {base} (merge base {sha}) is only new untracked files, so there is no DIFF.patch."
@@ -508,6 +531,87 @@ def _diff_material(repo: Path, base: str, budget: int) -> tuple[bytes, str, list
     return diff, merge_base, lines, excluded
 
 
+def _cov_key(path: str, repo: Path) -> str:
+    """A changed file's path in one comparable form: relative to `repo` (resolved), forward slashes, normalised and
+    case-folded. Gemini may write a CHANGES.txt path as listed, with backslashes or ./, or as the absolute path it
+    read; the guard logs resolved absolute paths."""
+    p = path.strip()
+    if Path(p).is_absolute():  # on Windows, only a path with a drive (or a UNC path)
+        q = Path(p)
+        try:  # as written first, so a link keeps its own name; resolved for 8.3 names and the like
+            p = (q if q.is_relative_to(repo) else q.resolve()).relative_to(repo).as_posix()
+        except (OSError, ValueError):
+            return ""  # outside the repository: it matches no changed file
+    p = posixpath.normpath(p.replace("\\", "/").lstrip("/"))
+    return "" if p == "." else p.casefold()
+
+
+def _coverage(entries, listed: list[str], omitted: int, tool_calls: list[dict], repo: Path) -> dict:
+    """Check a structured `base` review's `coverage` against what it had to cover: every file Gemini saw in
+    CHANGES.txt (`listed`, as `status<TAB>path` lines) except deleted ones, and `omitted` more that the list was cut
+    before. A file counts as reviewed only when Gemini says so and, for a new untracked file (?), which is not in the
+    diff, the guard log shows it read. `entries` is model output: anything malformed, an unknown status, or entries
+    for one file that disagree leave that file not accounted for."""
+    repo = repo.resolve()
+    expected = [(status, path) for status, sep, path in (line.partition("\t") for line in listed)
+                if sep and status != "D"]
+    read = {_cov_key(c["path"], repo) for c in tool_calls
+            if c.get("tool") == "read_file" and c.get("decision") == "allow" and isinstance(c.get("path"), str)}
+    claims: dict[str, set[tuple]] = {}
+    for e in entries if isinstance(entries, list) else []:
+        if not isinstance(e, dict) or not isinstance(e.get("path"), str):
+            continue
+        status = e.get("status") if isinstance(e.get("status"), str) else None
+        reason = " ".join(e["reason"].split()) if isinstance(e.get("reason"), str) else ""
+        claims.setdefault(_cov_key(e["path"], repo), set()).add((status, reason))
+    cov = {"expected": len(expected), "reviewed": 0, "missing": [], "skipped": [], "no_reason": [], "unread": [],
+           "omitted": omitted}
+    for status, path in expected:
+        key = _cov_key(path, repo)
+        claim = claims.get(key, set())
+        said = {s for s, _ in claim}
+        if said == {"reviewed"}:
+            if status == "?" and key not in read:
+                cov["unread"].append(path)
+            else:
+                cov["reviewed"] += 1
+        elif said == {"skipped"}:
+            reason = next((r for _, r in sorted(claim) if r), "")
+            if reason:
+                cov["skipped"].append({"path": path, "reason": reason})
+            else:
+                cov["no_reason"].append(path)
+        else:
+            cov["missing"].append(path)
+    cov["gap"] = bool(cov["missing"] or cov["no_reason"] or cov["unread"] or omitted)
+    return cov
+
+
+def coverage_tag(cov: dict) -> str:
+    """`coverage=reviewed/expected`, plus COVERAGE-GAP when files were left unaccounted for, for the result's
+    header line (MCP) or footer (CLI)."""
+    return f"coverage={cov['reviewed']}/{cov['expected']}" + (" COVERAGE-GAP" if cov["gap"] else "")
+
+
+def coverage_lines(cov: dict) -> list[str]:
+    """The files behind coverage_tag, one line per kind, including files skipped with a reason (no gap, but the lead
+    weighs the reason); empty when every file was reviewed."""
+    lines = []
+    if cov["missing"]:
+        lines.append("coverage: not accounted for: " + ", ".join(cov["missing"]))
+    if cov["no_reason"]:
+        lines.append("coverage: skipped without a reason: " + ", ".join(cov["no_reason"]))
+    if cov["unread"]:
+        lines.append("coverage: claimed reviewed but never read (untracked, not in the diff): "
+                     + ", ".join(cov["unread"]))
+    if cov["omitted"]:
+        lines.append(f"coverage: {cov['omitted']} more changed files were left out of CHANGES.txt (list cut at "
+                     f"{MAX_INDEX_FILES} files)")
+    if cov["skipped"]:
+        lines.append("coverage: skipped: " + "; ".join(f"{s['path']} ({s['reason']})" for s in cov["skipped"]))
+    return lines
+
+
 def _last_json(text: str):
     """The last of the JSON values in `text`. agy prints every result Gemini submits through `finish`: one that
     failed the --json-schema check is followed by the retry that passed (seen 2026-11-23), so the last one is the
@@ -528,7 +632,8 @@ def ask_gemini(prompt: str, files=(), model: str | None = None, cancel: Cancel |
                timeout_s: int = PRINT_TIMEOUT_S, repo: str | None = None, skills=(), structured: bool = False,
                proposal: bool = False, base: str | None = None) -> dict:
     """Run one prompt; return {"text", "model", "elapsed_s", "usage", "call_id", "denied", "isolated"}, plus "data"
-    (the parsed JSON, or None if it did not parse) when `structured` or `proposal`. Raises WorkerError on any failure.
+    (the parsed JSON, or None if it did not parse) when `structured` or `proposal`, and "coverage" (see _coverage)
+    for a structured `base` review whose answer parsed. Raises WorkerError on any failure.
     `cancel` lets another thread stop the call (the MCP server uses it when the client cancels). `timeout_s` is
     agy's own limit (the command line passes --timeout, CLI_TIMEOUT_S by default). `repo` mounts a
     repository read-only for agy to explore; `base` (with `repo`) makes it a review of the change from that git ref;
@@ -591,7 +696,8 @@ def ask_gemini(prompt: str, files=(), model: str | None = None, cancel: Cancel |
                 note += DIFF_NOTE.format(
                     diff=(DIFF_PATCH_TEXT if diff else NO_PATCH_TEXT).format(base=base, sha=merge_base),
                     n=len(changes),
-                    excluded=f"{excluded} secret or dependency files were left out. " if excluded else "")
+                    excluded=f"{excluded} secret or dependency files were left out. " if excluded else "",
+                    coverage=COVERAGE_TEXT if structured else "")
             full = note + "\n" + full
             extra = ["--add-dir", str(repo_path)]
         installed = _install_skills(Path(work), shared) if shared else []
@@ -606,7 +712,16 @@ def ask_gemini(prompt: str, files=(), model: str | None = None, cancel: Cancel |
             full = SKILLS_NOTE.format(suggested=hint, report=SKILLS_REPORT_JSON if structured else SKILLS_REPORT_TEXT) + full
         if structured:
             full = (PROPOSAL_NOTE if proposal else STRUCTURED_NOTE) + full
-            extra += ["--json-schema", str(PROPOSAL_SCHEMA if proposal else REVIEW_SCHEMA)]
+            schema = PROPOSAL_SCHEMA if proposal else REVIEW_SCHEMA
+            if diff_info:
+                # agy rejects a finish without coverage and has the model retry. The copy sits in the guard's own
+                # folder, which the model may not read; agy reads it itself, from the command line.
+                derived = json.loads(REVIEW_SCHEMA.read_text(encoding="utf-8"))
+                derived["properties"]["coverage"] = COVERAGE_SCHEMA
+                derived["required"].append("coverage")
+                schema = guard_log.parent / REVIEW_SCHEMA.name
+                schema.write_text(json.dumps(derived), encoding="utf-8")
+            extra += ["--json-schema", str(schema)]
         record = {"worker": "gemini", "model": model, "prompt": full, "files": file_records(checked),
                   "repo": str(repo_path) if repo_path else None, "quota_check": quota_note,
                   "skills_suggested": suggested, "structured": structured, "proposal": proposal}
@@ -645,6 +760,11 @@ def ask_gemini(prompt: str, files=(), model: str | None = None, cancel: Cancel |
             data = None
     if data is None:
         text = _restore_paths(text, str(inputs), copies)
+    coverage = None
+    if diff_info and data is not None:
+        changes = diff_info[2]
+        coverage = _coverage(data.get("coverage"), changes[:MAX_INDEX_FILES],
+                             sum(not c.startswith("D\t") for c in changes[MAX_INDEX_FILES:]), tool_calls, repo_path)
     out = {
         "text": text,
         "model": model,
@@ -655,9 +775,12 @@ def ask_gemini(prompt: str, files=(), model: str | None = None, cancel: Cancel |
     }
     if structured:
         out["data"] = data
+    if coverage is not None:
+        out["coverage"] = coverage
     log_call({**record, "elapsed_s": out["elapsed_s"], "usage": out["usage"], "response": out["text"],
               "tool_calls": tool_calls, "conversation_id": cid, "agy_transcript": _transcript(cid),
-              "isolated": out["isolated"], **({"json_valid": data is not None} if structured else {})})
+              "isolated": out["isolated"], **({"json_valid": data is not None} if structured else {}),
+              **({"coverage": coverage} if coverage is not None else {})})
     out["denied"] = [c for c in tool_calls if c.get("decision") != "allow"]
     return out
 
@@ -754,9 +877,13 @@ def main() -> int:
         print("warning: the structured answer is not valid JSON; the raw text is above", file=sys.stderr)
     for d in out["denied"]:
         print(f"guard denied {d.get('tool')} {d.get('path') or ''}: {d.get('reason')}", file=sys.stderr)
+    cov = out.get("coverage")
+    for line in coverage_lines(cov) if cov else []:
+        print(line, file=sys.stderr)
     u = out["usage"]
     print(
-        f"[{out['model']}] {out['elapsed_s']}s  in={u.get('input_tokens')} out={u.get('output_tokens')} "
+        f"[{out['model']}{' ' + coverage_tag(cov) if cov else ''}] {out['elapsed_s']}s  "
+        f"in={u.get('input_tokens')} out={u.get('output_tokens')} "
         f"thinking={u.get('thinking_tokens')} cache_read={u.get('cache_read_tokens')} id={out['call_id']}",
         file=sys.stderr,
     )

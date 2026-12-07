@@ -24,8 +24,15 @@ You are the lead: you decide, implement and verify. Gemini is a read-only review
 3. **Model.** Use the tier table in the `ask_gemini` description: `gemini-4-neon-high` for multi-file or design reviews, `gemini-4-neon-medium` for one module. If quota refuses, take the model the error suggests, or do the review yourself and say so.
 4. **Skills.** Suggest the zero to three shared skills that fit the domain in `skills` (for example `review-animations` for motion code). Gemini sees every shared skill and decides for itself; its choices are part of the cross-check.
 5. **Call** `ask_gemini` with `structured: true`, everything in one call. Delegating the call to the `gemini-reviewer` subagent is fine when you want to keep your own context small.
-6. **Verify every finding** against the source: read the cited lines, and run code or tests where it is cheap. Classify each as adopted, rejected (with the reason) or unverified. Treat `skills_used`, `rejected_suggestions` and `suggested_skills` the same way: weigh them, and tell the user about any skill Gemini suggests that the library lacks.
-7. **Fix** adopted findings. Fix small ones yourself; they never justify another review.
+6. **Verify every finding** against the source: read the cited code, and run code or tests where it is cheap. Classify each as adopted, rejected or unverified. Wrongly rejecting a real problem costs more than keeping a false one, so for a factual claim (a bug, a broken contract, a missing check):
+   - Reject it only with evidence you can name: (a) the code or behavior it describes does not exist in the reviewed material (look in other files first when the cited path or line looks wrong); (b) a specific line, or a short directly checkable path, plainly contradicts its central claim; or (c) running the finding's own trigger shows that a deterministic effect it claims does not happen.
+   - Otherwise it is unverified, not rejected: when you cannot confirm it, when a reproduction you devised yourself failed, or when an unrelated test passes.
+   - Judge the claim, not the citation: a wrong line number or a slightly misquoted snippet is no reason to reject a claim that holds; correct the location.
+   - Be strictest with concurrency, bounds and memory safety, behavior or compatibility changes, and a parameter accepted but never used: being sure the language or runtime will not behave as claimed is not evidence, and a run that does not show a timing-dependent effect proves nothing, so a race or ordering claim needs (a) or (b).
+
+   A recommendation (a design alternative, a scope or style suggestion) is different: you may decline it, recorded as rejected with the trade-off or scope reason. Treat `skills_used`, `rejected_suggestions` and `suggested_skills` the same way: weigh them, and tell the user about any skill Gemini suggests that the library lacks.
+7. **Check coverage** (diff reviews). The header shows `coverage=R/E`: files reviewed out of the changed files to account for (deleted ones excluded). It adds `COVERAGE-GAP` when a file was not accounted for, was skipped without a reason, was claimed as reviewed although Gemini never read it (an untracked file, which is not in the diff), or was cut from a very long list. The `coverage:` lines under the header name those files (or count the ones cut from the list), and the ones skipped with a reason. Review the gap files yourself or send them in a follow-up call with `files`, judge each skip reason, and report any file nobody reviewed.
+8. **Fix** adopted findings. Fix small ones yourself; they never justify another review.
 
 ## Independent proposal
 
@@ -43,7 +50,7 @@ Only after substantive changes made for blocking or major findings. Each re-revi
 
 ## Report to the user
 
-- Each finding with its verdict: adopted, rejected (why) or unverified. For an independent proposal, the decision-by-decision table instead.
+- Each finding with its verdict: adopted, rejected (the evidence that disproves it, or for a recommendation why you declined it) or unverified (what would settle it). For an independent proposal, the decision-by-decision table instead.
 - The skills Gemini read, rejected and suggested.
-- The model and the header line from the tool result; repeat `NOT-ISOLATED`, `denied=N` or `JSON-INVALID` if the header shows them.
-- What was not reviewed or not verified.
+- The model and the header line from the tool result; repeat `NOT-ISOLATED`, `denied=N`, `JSON-INVALID` or `COVERAGE-GAP` if the header shows them, and every `coverage:` line under it, also when there is no gap.
+- What was not reviewed or not verified, including changed files nobody reviewed.
