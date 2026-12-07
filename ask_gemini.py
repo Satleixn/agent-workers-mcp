@@ -15,8 +15,9 @@ other tool. Two ways to give it material:
 Isolation: agy runs with its own home (AGY_HOME, passed with --gemini_dir), so the user's agy plugins, skills and
 GEMINI.md never reach a review; that home's GEMINI.md is reviewer_rules.md. The shared skills (SKILLS_DIR, minus
 lead-only "lead-*" ones) are copied into the workspace's .agents/skills for Gemini to choose from; `skills` names the
-ones the caller suggests. `structured` asks for the result as JSON matching review_schema.json; `proposal` asks
-Gemini for its own independent plan instead, as JSON matching proposal_schema.json.
+ones the caller suggests. `structured` asks for the result as JSON matching review_schema.json, each finding with
+a verbatim `quote` that is looked up in the material Gemini had (see _quotes); `proposal` asks Gemini for its own
+independent plan instead, as JSON matching proposal_schema.json.
 
 Model choice (see docs/manual.md):
   gemini-4-hydrogen-low     fast: classify, extract, short summaries
@@ -24,7 +25,7 @@ Model choice (see docs/manual.md):
   gemini-4-neon-medium      second opinion on one function or module (default)
   gemini-4-neon-high        multi-file review, architecture review, hard bug hypotheses
   gemini-4-neon-xhigh       maths/statistics correctness, hardest reasoning (tell the user first)
-  gemini-4-argon-high       stand-in for neon-high/xhigh when the Gemini pool runs low (separate quota)
+  gemini-4-carbon-*         low/medium/high; replaced Argon 2026-12, same pool as Neon, not yet ranked: only when asked
 Each call costs ~11k input tokens of agent overhead (~24k before agy got its own home), so batch small questions.
 
 Usage:
@@ -36,6 +37,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import bisect
 import contextlib
 import hashlib
 import json
@@ -93,7 +95,13 @@ SKILLS_NOTE = (
 SKILLS_REPORT_TEXT = ("End your answer with a short 'Skills' section: skills you read, suggestions you rejected "
                       "and why, skills you would add.")
 SKILLS_REPORT_JSON = "Report them in skills_used, rejected_suggestions and suggested_skills."
-STRUCTURED_NOTE = "Answer only with JSON that matches the required schema; give each finding its location and evidence.\n"
+STRUCTURED_NOTE = (
+    "Answer only with JSON that matches the required schema; give each finding its location and evidence. In "
+    "`quote`, copy one to five consecutive lines of the code or text the finding is about, exactly as they stand in "
+    "the file named in `location` (code the change removed: as in DIFF.patch), without read_file's line numbers, "
+    "diff +/- markers or `...`; each quote is looked up in the material. Leave `quote` out only for something "
+    "absent.\n"
+)
 PROPOSAL_NOTE = (
     "This is an independent proposal: draft your own plan for the task from the brief and the material, without "
     "guessing at any approach the lead may have in mind. Answer only with JSON that matches the required schema; for "
@@ -130,6 +138,8 @@ DIFF_PATCH_TEXT = ("DIFF.patch in your working directory is `git diff` from {bas
                    "repository's working tree, committed and uncommitted changes together.")
 NO_PATCH_TEXT = "The change from {base} (merge base {sha}) is only new untracked files, so there is no DIFF.patch."
 MAX_INDEX_FILES = 5000
+QUOTE_MAX_BYTES = 20_000_000  # repository files read back from disk for the quote check, all together
+QUOTE_SHOW = 3  # places listed per finding in the quote lines
 # Directories never listed in FILES.txt (dependencies and build output, not the code under review).
 INDEX_SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", "dist",
                    "build"}
@@ -137,9 +147,11 @@ GIT_TIMEOUT_S = 120
 # Flags for every diff of a `base` review. No program from the repository's config runs (external diff, textconv);
 # a rename shows as delete + add, so the side under a secret old name stays out (the new name is checked like any
 # other file, by name and content, as in plain repo mode) and every --name-status entry has two fields;
-# a submodule shows only as a commit change, whatever diff.submodule says; and a `repo` that is a subdirectory of a
-# larger repository gets only its own changes, with paths relative to it (the guard's root).
-DIFF_FLAGS = ("--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--submodule=short", "--relative")
+# a submodule shows only as a commit change, whatever diff.submodule says; a `repo` that is a subdirectory of a
+# larger repository gets only its own changes, with paths relative to it (the guard's root); and DIFF.patch names
+# files a/... and b/... even under diff.noprefix or diff.mnemonicPrefix, as _diff_sides expects.
+DIFF_FLAGS = ("--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--submodule=short", "--relative",
+              "--src-prefix=a/", "--dst-prefix=b/")
 # Windows caps a whole command line at 32,767 characters, and the prompt travels on it (--print=...).
 MAX_CMDLINE_CHARS = 32_000
 # Environment variables agy never needs. Dropping them keeps our DeepSeek key away from it, and keeps a
@@ -612,6 +624,242 @@ def coverage_lines(cov: dict) -> list[str]:
     return lines
 
 
+def _word(c: str) -> bool:
+    return c.isalnum() or c == "_"
+
+
+def _norm_line(line: str) -> str:
+    """A line in the form quotes are compared in, the same for the quote and the material: without read_file's line
+    number (`549: `), leading diff markers, list dashes or runs of whitespace. Lines that differ only there compare
+    equal; that is the price of matching quotes copied from read_file output or DIFF.patch."""
+    return " ".join(re.sub(r"^\d+:", "", line.strip()).lstrip("+- \t").split())
+
+
+def _quote_index(lines: list[tuple[int, str]]) -> tuple[str, list[int], list[int]]:
+    """The non-blank lines of `lines` ((line number, text) pairs) normalised and joined with newlines, with the
+    offset where each starts and its line number."""
+    parts, starts, numbers, pos = [], [], [], 0
+    for n, line in lines:
+        s = _norm_line(line)
+        if s:
+            parts.append(s)
+            starts.append(pos)
+            numbers.append(n)
+            pos += len(s) + 1
+    return "\n".join(parts), starts, numbers
+
+
+def _find_quote(quote: str, index: tuple[str, list[int], list[int]]) -> list[tuple[int, int]]:
+    """(first line, last line) of each place the normalised `quote` occurs in an indexed text. The first and last
+    quoted lines may be parts of lines, but not parts of words."""
+    text, starts, numbers = index
+    hits, i = [], text.find(quote)
+    while i != -1:
+        j = i + len(quote)
+        if not (_word(quote[0]) and i and _word(text[i - 1])) and not (_word(quote[-1]) and j < len(text)
+                                                                     and _word(text[j])):
+            hits.append((numbers[bisect.bisect_right(starts, i) - 1], numbers[bisect.bisect_right(starts, j - 1) - 1]))
+        i = text.find(quote, i + 1)
+    return hits
+
+
+def _diff_sides(diff: bytes) -> dict[str, dict[str, list[tuple[int, str]]]]:
+    """Each file's lines in DIFF.patch, as Gemini saw them there, in three views of (line number, text): `new`
+    (context and added lines, new numbers), `old` (context and removed lines, old numbers) and `diff` (every line in
+    patch order, for a quote that spans removed and added lines). A NUL line, which no quote holds, separates hunks,
+    so a quote cannot run from one hunk into the next. DIFF_FLAGS makes git name every file a/... and b/...."""
+    files: dict[str, dict[str, list]] = {}
+    cur, in_hunk, old, new = None, False, 0, 0
+    for line in diff.decode("utf-8", errors="replace").split("\n"):
+        if line.startswith("diff --git "):
+            cur, in_hunk = None, False
+        elif not in_hunk and line.startswith(("--- ", "+++ ")):
+            path = line[4:].rstrip("\t\r").strip('"')  # git ends a name with spaces with a tab
+            if path != "/dev/null":
+                path = path[2:] if path[:2] in ("a/", "b/") else path
+                cur = files.setdefault(path, {"new": [], "old": [], "diff": []})
+        elif line.startswith("@@ ") and cur is not None:
+            m = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)", line)
+            if m:
+                old, new, in_hunk = int(m[1]), int(m[2]), True
+                for view in cur.values():
+                    if view:
+                        view.append((0, "\0"))
+        elif in_hunk and line[:1] in (" ", "+", "-"):
+            kind, text = line[0], line[1:]
+            if kind != "+":
+                cur["old"].append((old, text))
+            if kind != "-":
+                cur["new"].append((new, text))
+            cur["diff"].append((old if kind == "-" else new, text))
+            old += kind != "+"
+            new += kind != "-"
+    return files
+
+
+def _quote_sources(prompt: str, sent: dict[str, bytes], repo: Path | None, tool_calls: list[dict],
+                   diff: bytes) -> list[tuple[str, str, str, list[tuple[int, str]]]]:
+    """The material Gemini had, as (label, key, view, numbered lines): the caller's prompt, the `files` copies (the
+    bytes sent), the repository files the guard let it read (read back from disk: only files it allowed, so they
+    passed the secret checks), and in a `base` review each file's views in DIFF.patch (see _diff_sides). `key` is the
+    label case-folded, for finding the file in a location; the prompt has none. `view` is prompt, file, new, old or
+    diff."""
+    def numbered(data: bytes | str) -> list[tuple[int, str]]:
+        text = data.decode("utf-8", errors="replace") if isinstance(data, bytes) else data
+        return list(enumerate(text.split("\n"), 1))  # not splitlines(): \f, \x85 or U+2028 would shift the numbers
+
+    sources = [("prompt", "", "prompt", numbered(prompt))]
+    sources += [(name, name.casefold(), "file", numbered(data)) for name, data in sent.items()]
+    seen, total = set(), 0
+    for c in tool_calls:
+        if c.get("tool") != "read_file" or c.get("decision") != "allow" or not isinstance(c.get("path"), str):
+            continue
+        try:
+            p = Path(c["path"]).resolve()
+            if repo is None or not p.is_relative_to(repo) or p in seen or is_denied_path(p):
+                continue
+            seen.add(p)
+            size = p.stat().st_size
+            if size > MAX_TOTAL_BYTES or total + size > QUOTE_MAX_BYTES:
+                continue
+            total += size
+            lines = numbered(p.read_bytes())
+        except OSError:
+            continue
+        rel = p.relative_to(repo).as_posix()
+        sources.append((rel, rel.casefold(), "file", lines))
+    for path, views in _diff_sides(diff).items():
+        sources += [(path, path.casefold(), view, lines) for view, lines in views.items()]
+    return sources
+
+
+_LINE_REF = r"l?\d{1,7}(?:\s*[-–]\s*l?\d{1,7})?"
+_LINE_LIST = rf"{_LINE_REF}(?:\s*(?:,|and)\s*{_LINE_REF})*"
+
+
+def _cited(location: str, names: dict[str, tuple[str, ...]],
+           bare: dict[str, tuple[str, ...]]) -> dict[str, list[tuple[int, int]]]:
+    """The material files a finding's location names, each with its line ranges: "a.py:48-50,93", "a.py#L12-L20",
+    "plan.md (Design, lines 37-38)". Locations often name several files. A file counts when its path (`names`: text
+    as it may stand in a location, case-folded, to source keys) appears as a whole path, also at the end of an
+    absolute path or after files/, or its bare name (`bare`, to every file of that name) appears with nothing
+    path-like before it. Its lines are the numbers right after it (":", "#L") or after "line"/"lines" before the next
+    named file; other numbers, such as a section, a step or a folder's 2, are not lines."""
+    loc = location.replace("\\", "/").casefold()
+    spans = []
+    for text, keys, is_bare in [*((t, k, False) for t, k in names.items()), *((t, k, True) for t, k in bare.items())]:
+        i = loc.find(text)
+        while i != -1:
+            j = i + len(text)
+            before, after = loc[i - 1:i], loc[j:j + 2]
+            if not (before and (_word(before) or before in ".-" or (is_bare and before == "/"))) and not (
+                    after and (_word(after[0]) or after[0] in "-/" or (after[0] == "." and _word(after[1:] or " ")))):
+                spans.append((i, j, keys))
+            i = loc.find(text, i + 1)
+    spans = sorted(s for s in spans if not any(o[0] <= s[0] and s[1] <= o[1] and o[1] - o[0] > s[1] - s[0]
+                                               for o in spans))
+    cited: dict[str, list[tuple[int, int]]] = {}
+    for k, (_, j, keys) in enumerate(spans):
+        seg = loc[j:spans[k + 1][0] if k + 1 < len(spans) else len(loc)]
+        refs = re.findall(rf"^\s*[:#]\s*({_LINE_LIST})", seg) + re.findall(rf"\blines?\s+({_LINE_LIST})", seg)
+        ranges = [(min(int(a), int(b or a)), max(int(a), int(b or a)))
+                  for ref in refs for a, b in re.findall(r"(\d{1,7})(?:\s*[-–]\s*l?(\d{1,7}))?", ref)]
+        for key in keys:
+            cited.setdefault(key, []).extend(ranges)
+    return cited
+
+
+def _quotes(findings, sources: list[tuple[str, str, str, list[tuple[int, str]]]],
+            aliases: dict[str, str] | None = None) -> dict:
+    """Look up each finding's `quote` in the material Gemini had (`sources`, see _quote_sources) and compare it with
+    the finding's `location`. `aliases` maps other text a location may hold for a source (a `files` copy's original
+    path, case-folded, with forward slashes) to its key. Status per finding: matched (in a file the location names,
+    at lines it names or at any line when it names none; or anywhere when the location names no file at all),
+    shifted (in that file at other lines), old (only in lines the change removed), elsewhere (only in other
+    material), nowhere (not in the material: the code may not exist, or the quote is paraphrased), unquoted.
+    `findings` is model output: anything malformed counts as unquoted."""
+    keys = list(dict.fromkeys(key for _, key, _, _ in sources if key))
+    names = {key: (key,) for key in keys}
+    by_name: dict[str, list[str]] = {}
+    for key in keys:
+        by_name.setdefault(posixpath.basename(key), []).append(key)
+    bare = {b: tuple(ks) for b, ks in by_name.items() if b not in names}
+    names.update({text: (key,) for text, key in (aliases or {}).items() if key in names})
+    indexes: dict[int, tuple] = {}
+    out = {"total": 0, "found": 0, "findings": []}
+
+    def place(src, a: int, b: int) -> str:
+        label, _, view, _ = src
+        lines = f"{a}" if a == b else f"{a}-{b}"
+        return f"{label} (diff)" if view == "diff" else f"{label}:{lines}" + (" (old)" if view == "old" else "")
+
+    for n, f in enumerate(findings if isinstance(findings, list) else [], 1):
+        f = f if isinstance(f, dict) else {}
+        loc = f.get("location") if isinstance(f.get("location"), str) else ""
+        lines = f.get("quote").strip().split("\n") if isinstance(f.get("quote"), str) else []
+        if lines and lines[0].strip().startswith("```"):  # a quote wrapped in a code fence
+            lines = lines[1:-1] if len(lines) > 1 and lines[-1].strip() == "```" else lines[1:]
+        quote = "\n".join(s for s in map(_norm_line, lines) if s)
+        group: list = []
+        if not quote:
+            status = "unquoted"
+        else:
+            hits = []
+            for i, src in enumerate(sources):
+                if i not in indexes:
+                    indexes[i] = _quote_index(src[3])
+                hits += [(src, a, b) for a, b in _find_quote(quote, indexes[i])]
+            cited = _cited(loc, names, bare)
+            mine = [h for h in hits if h[0][1] in cited]
+            numbered = [h for h in mine if h[0][2] in ("file", "new")]
+            old = [h for h in mine if h[0][2] == "old"]
+            if any(not cited[s[1]] or any(a <= hi and b >= lo for lo, hi in cited[s[1]]) for s, a, b in numbered):
+                status = "matched"
+            elif numbered:
+                status, group = "shifted", numbered
+            elif old:
+                status, group = "old", old
+            elif mine or (hits and not cited and not re.search(r"[\w-]\.[a-z][a-z0-9]{0,7}\b", loc.casefold())):
+                status = "matched"  # in the change's own lines (removed and added together), or no file named
+            elif hits:  # also when the location names a file Gemini never had
+                status, group = "elsewhere", [h for h in hits if h[0][2] != "diff"] or hits
+            else:
+                status = "nowhere"
+        at = list(dict.fromkeys(place(*h) for h in group))
+        out["total"] += 1
+        out["found"] += status not in ("nowhere", "unquoted")
+        out["findings"].append({"n": n, "status": status, "location": loc, "at": at[:QUOTE_SHOW], "places": len(at)})
+    return out
+
+
+def quotes_tag(q: dict) -> str:
+    """`quotes=found/findings`, plus QUOTE-UNMATCHED when some quote is nowhere in the material, for the result's
+    header line (MCP) or footer (CLI)."""
+    return f"quotes={q['found']}/{q['total']}" + (
+        " QUOTE-UNMATCHED" if any(f["status"] == "nowhere" for f in q["findings"]) else "")
+
+
+def quote_lines(q: dict) -> list[str]:
+    """The findings behind quotes_tag, one line per kind; empty when every finding's quote was where it says."""
+    kinds = (("nowhere", "not found in the material Gemini had"), ("elsewhere", "found only outside the cited files"),
+             ("shifted", "found at other lines"), ("old", "found only in lines the change removed"))
+    lines = []
+    for status, text in kinds:
+        items = []
+        for f in q["findings"]:
+            if f["status"] == status:
+                loc = f["location"] if len(f["location"]) <= 80 else f["location"][:77] + "..."
+                at = ", ".join(f["at"]) + (f" and {f['places'] - len(f['at'])} more"
+                                           if f["places"] > len(f["at"]) else "")
+                items.append(f"#{f['n']} ({loc})" + (f" at {at}" if at else ""))
+        if items:
+            lines.append(f"quotes: {text}: " + "; ".join(items))
+    unquoted = [f"#{f['n']}" for f in q["findings"] if f["status"] == "unquoted"]
+    if unquoted:
+        lines.append("quotes: no quote: " + ", ".join(unquoted))
+    return lines
+
+
 def _last_json(text: str):
     """The last of the JSON values in `text`. agy prints every result Gemini submits through `finish`: one that
     failed the --json-schema check is followed by the retry that passed (seen 2026-11-23), so the last one is the
@@ -632,8 +880,9 @@ def ask_gemini(prompt: str, files=(), model: str | None = None, cancel: Cancel |
                timeout_s: int = PRINT_TIMEOUT_S, repo: str | None = None, skills=(), structured: bool = False,
                proposal: bool = False, base: str | None = None) -> dict:
     """Run one prompt; return {"text", "model", "elapsed_s", "usage", "call_id", "denied", "isolated"}, plus "data"
-    (the parsed JSON, or None if it did not parse) when `structured` or `proposal`, and "coverage" (see _coverage)
-    for a structured `base` review whose answer parsed. Raises WorkerError on any failure.
+    (the parsed JSON, or None if it did not parse) when `structured` or `proposal`, "coverage" (see _coverage)
+    for a structured `base` review whose answer parsed, and "quotes" (see _quotes) for a structured review with
+    findings. Raises WorkerError on any failure.
     `cancel` lets another thread stop the call (the MCP server uses it when the client cancels). `timeout_s` is
     agy's own limit (the command line passes --timeout, CLI_TIMEOUT_S by default). `repo` mounts a
     repository read-only for agy to explore; `base` (with `repo`) makes it a review of the change from that git ref;
@@ -673,11 +922,13 @@ def ask_gemini(prompt: str, files=(), model: str | None = None, cancel: Cancel |
         # neither overwrite the guard nor be loaded by agy as part of this workspace's configuration.
         inputs = Path(work) / "files"
         copies: dict[str, Path] = {}
+        sent: dict[str, bytes] = {}
         for name, (p, data) in _copy_names(checked).items():
             dest = inputs / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(data)
             copies[name] = p
+            sent[name] = data
         guard_log = _install_guard(Path(work), [Path(work)] + ([repo_path] if repo_path else []), structured)
         full = prompt
         if copies:
@@ -765,6 +1016,12 @@ def ask_gemini(prompt: str, files=(), model: str | None = None, cancel: Cancel |
         changes = diff_info[2]
         coverage = _coverage(data.get("coverage"), changes[:MAX_INDEX_FILES],
                              sum(not c.startswith("D\t") for c in changes[MAX_INDEX_FILES:]), tool_calls, repo_path)
+    quotes = None
+    findings = data.get("findings") if structured and not proposal and data is not None else None
+    if isinstance(findings, list) and findings:
+        quotes = _quotes(findings, _quote_sources(prompt, sent, repo_path, tool_calls,
+                                                  diff_info[0] if diff_info else b""),
+                         {p.as_posix().casefold(): name.casefold() for name, p in copies.items()})
     out = {
         "text": text,
         "model": model,
@@ -777,10 +1034,13 @@ def ask_gemini(prompt: str, files=(), model: str | None = None, cancel: Cancel |
         out["data"] = data
     if coverage is not None:
         out["coverage"] = coverage
+    if quotes is not None:
+        out["quotes"] = quotes
     log_call({**record, "elapsed_s": out["elapsed_s"], "usage": out["usage"], "response": out["text"],
               "tool_calls": tool_calls, "conversation_id": cid, "agy_transcript": _transcript(cid),
               "isolated": out["isolated"], **({"json_valid": data is not None} if structured else {}),
-              **({"coverage": coverage} if coverage is not None else {})})
+              **({"coverage": coverage} if coverage is not None else {}),
+              **({"quotes": quotes} if quotes is not None else {})})
     out["denied"] = [c for c in tool_calls if c.get("decision") != "allow"]
     return out
 
@@ -816,15 +1076,16 @@ def _quota_rows() -> list[dict]:
 
 
 def _check_quota(model: str) -> str:
-    """Refuse a call its quota pool cannot afford; return a note for the call log. Argon has its own pool,
-    every other model draws on "Gemini Models". If the quota query itself fails the call goes ahead: the real
-    call will then report what is wrong with agy more clearly."""
+    """Refuse a call its quota pool cannot afford; return a note for the call log. Every Gemini model draws on
+    "Gemini Models" (Argon, which had a pool of its own, left agy in 2026-12; Carbon shows no pool of its own). If
+    the quota query itself fails the call goes ahead: the real call will then report what is wrong with agy more
+    clearly."""
     try:
         rows = _quota_rows()
     except WorkerError as e:
         print(f"quota check failed, calling anyway: {e}", file=sys.stderr)
         return f"check failed: {e}"
-    group = "Gemini 4 Argon" if "argon" in model else "Gemini Models"
+    group = "Gemini Models"
     live = [r for r in rows if r["group"] == group]
     for r in live:
         if r["remaining_pct"] < QUOTA_STOP_PCT:
@@ -834,8 +1095,7 @@ def _check_quota(model: str) -> str:
         for r in live:
             if "five hour" in r["bucket"].lower() and r["remaining_pct"] < QUOTA_HIGH_TIER_PCT:
                 raise WorkerError(f"{model} needs the Gemini five-hour quota at {QUOTA_HIGH_TIER_PCT}% or more, it is "
-                                  f"at {r['remaining_pct']}%; use gemini-4-argon-high (separate quota) or "
-                                  "gemini-4-neon-medium instead")
+                                  f"at {r['remaining_pct']}%; use gemini-4-neon-medium instead")
     return ", ".join(f"{r['bucket']} {r['remaining_pct']}%" for r in live) or f"no {group} buckets"
 
 
@@ -877,12 +1137,13 @@ def main() -> int:
         print("warning: the structured answer is not valid JSON; the raw text is above", file=sys.stderr)
     for d in out["denied"]:
         print(f"guard denied {d.get('tool')} {d.get('path') or ''}: {d.get('reason')}", file=sys.stderr)
-    cov = out.get("coverage")
-    for line in coverage_lines(cov) if cov else []:
+    cov, quotes = out.get("coverage"), out.get("quotes")
+    for line in (coverage_lines(cov) if cov else []) + (quote_lines(quotes) if quotes else []):
         print(line, file=sys.stderr)
+    tags = "".join(f" {t}" for t in (coverage_tag(cov) if cov else "", quotes_tag(quotes) if quotes else "") if t)
     u = out["usage"]
     print(
-        f"[{out['model']}{' ' + coverage_tag(cov) if cov else ''}] {out['elapsed_s']}s  "
+        f"[{out['model']}{tags}] {out['elapsed_s']}s  "
         f"in={u.get('input_tokens')} out={u.get('output_tokens')} "
         f"thinking={u.get('thinking_tokens')} cache_read={u.get('cache_read_tokens')} id={out['call_id']}",
         file=sys.stderr,

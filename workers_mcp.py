@@ -12,7 +12,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from ask_deepseek import ask_deepseek as _ask_deepseek
 from ask_gemini import (Cancel, ask_gemini as _ask_gemini, coverage_lines, coverage_tag,
-                        gemini_quota as _gemini_quota)
+                        gemini_quota as _gemini_quota, quote_lines, quotes_tag)
 from worker_common import WorkerError
 
 server = MCPServer("workers")
@@ -51,8 +51,9 @@ async def ask_gemini(prompt: str, files: list[str] = [], model: str | None = Non
     (~/.claude/skills minus lead-* ones) is available to Gemini, which picks what to read.
       skills      names of shared skills you suggest for this task (manual-only ones included); Gemini may reject
                   them or use others, and reports which it read, rejected and would add.
-      structured  true: the answer is JSON with summary, findings (severity, location, claim, evidence, confidence),
-                  skills_used, rejected_suggestions, suggested_skills. Use it for reviews you will verify item by item.
+      structured  true: the answer is JSON with summary, findings (severity, location, claim, evidence, confidence,
+                  and a verbatim quote of the code concerned), skills_used, rejected_suggestions, suggested_skills.
+                  Use it for reviews you will verify item by item.
       proposal    true: instead of reviewing, Gemini drafts its own independent plan, as JSON with summary,
                   assumptions, decisions (each with topic, choice, rationale, alternatives, confidence and optional
                   evidence), steps,
@@ -65,7 +66,11 @@ async def ask_gemini(prompt: str, files: list[str] = [], model: str | None = Non
     base review adds coverage=R/E (files reviewed / files to account for) and COVERAGE-GAP when a file was not
     accounted for, skipped without a reason, claimed as reviewed though never read (untracked), or cut from a long
     list; lines under the header name those files (or count the ones cut from the list) and the ones skipped with a
-    reason.
+    reason. A structured review with findings adds quotes=F/T (findings whose quote was found in the material Gemini
+    had / findings) and QUOTE-UNMATCHED when a quote was found nowhere: check that finding first, as the code it
+    describes may not exist, but a paraphrased quote is no proof. Lines under the header list those findings, quotes
+    found at other lines or in another file (the right location) or only in lines the change removed, and findings
+    without a quote.
 
     Pick `model` by task (default gemini-4-neon-medium):
       gemini-4-hydrogen-low     classify, extract, short summaries, format conversion
@@ -73,14 +78,15 @@ async def ask_gemini(prompt: str, files: list[str] = [], model: str | None = Non
       gemini-4-neon-medium      second opinion on one function or module
       gemini-4-neon-high        multi-file review, architecture review, hard bug hypotheses
       gemini-4-neon-xhigh       maths/statistics correctness, hardest reasoning; tell the user before using
-      gemini-4-argon-high       stand-in for neon-high/xhigh when the Gemini pool is low (separate quota)
-    Quota is checked automatically before each call: any bucket of the model's pool under 10% -> the call is
+      gemini-4-carbon-low/medium/high  replaced Argon (2026-12); same quota pool as Neon and not yet compared
+                                with it, so use it only when the user asks for it
+    Quota is checked automatically before each call: any bucket of the Gemini pool under 10% -> the call is
     refused, do the work yourself and tell the user; Gemini five-hour bucket under 25% -> neon-high/xhigh are
-    refused, retry with gemini-4-argon-high (separate quota) or gemini-4-neon-medium as the error suggests.
+    refused, retry with gemini-4-neon-medium as the error suggests.
     Each call carries ~11k tokens of agent overhead, so batch small questions into one call.
     A call can take up to an hour (Esc stops it at once): neon-high on 100KB+ of input often thinks for 3+
     minutes, and repository reviews on neon-high/xhigh have taken up to ~15. Files may total
-    700KB, but for neon-high, neon-xhigh or argon keep each call under ~150KB and split larger reviews by module.
+    700KB, but for neon-high or neon-xhigh keep each call under ~150KB and split larger reviews by module.
     After a timeout, drop a level or split the input instead of retrying the same call.
     Do not hand over code changes, user decisions or anything involving secrets.
     The answer is a lead: verify numbers and claims yourself before using them.
@@ -99,11 +105,12 @@ async def ask_gemini(prompt: str, files: list[str] = [], model: str | None = Non
     except WorkerError as e:
         raise ToolError(str(e))
     denied = out.get("denied") or []
-    cov = out.get("coverage")
+    cov, quotes = out.get("coverage"), out.get("quotes")
     extra = ((f" denied={len(denied)}" if denied else "") + ("" if out.get("isolated") else " NOT-ISOLATED")
              + (" JSON-INVALID" if (structured or proposal) and out.get("data") is None else "")
-             + (f" {coverage_tag(cov)}" if cov else ""))
-    return _with_meta(out, extra, "\n".join(coverage_lines(cov)) if cov else "")
+             + (f" {coverage_tag(cov)}" if cov else "") + (f" {quotes_tag(quotes)}" if quotes else ""))
+    note = (coverage_lines(cov) if cov else []) + (quote_lines(quotes) if quotes else [])
+    return _with_meta(out, extra, "\n".join(note))
 
 
 @server.tool()
