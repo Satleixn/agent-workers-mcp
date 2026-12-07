@@ -11,21 +11,24 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ask_deepseek import ask_deepseek as _ask_deepseek
-from ask_gemini import Cancel, ask_gemini as _ask_gemini, gemini_quota as _gemini_quota
+from ask_gemini import (Cancel, ask_gemini as _ask_gemini, coverage_lines, coverage_tag,
+                        gemini_quota as _gemini_quota)
 from worker_common import WorkerError
 
 server = MCPServer("workers")
 
 
-def _with_meta(out: dict, extra: str = "") -> str:
-    """Header line: model, time, tokens and the call id that finds this call in tools/logs/YYYY-MM.jsonl."""
+def _with_meta(out: dict, extra: str = "", note: str = "") -> str:
+    """Header line: model, time, tokens and the call id that finds this call in tools/logs/YYYY-MM.jsonl; then the
+    `note` lines, if any, before the answer."""
     u = out["usage"]
     tokens = " ".join(f"{k}={v}" for k, v in u.items() if isinstance(v, int))
     reasoning = (u.get("completion_tokens_details") or {}).get("reasoning_tokens")  # DeepSeek nests this one
     if reasoning:
         tokens += f" reasoning_tokens={reasoning}"
     peak = " PEAK-2x-price" if out.get("peak") else ""
-    return f"[{out['model']}{extra}] {out['elapsed_s']}s {tokens} id={out['call_id']}{peak}\n\n{out['text']}"
+    head = f"[{out['model']}{extra}] {out['elapsed_s']}s {tokens} id={out['call_id']}{peak}"
+    return f"{head}\n{note}\n\n{out['text']}" if note else f"{head}\n\n{out['text']}"
 
 
 @server.tool()
@@ -41,8 +44,9 @@ async def ask_gemini(prompt: str, files: list[str] = [], model: str | None = Non
       base   with repo: a git ref (main, origin/main); the call reviews the change from the merge base of base and
              HEAD to the working tree, committed and uncommitted (a branch, a PR, or work not yet committed). The
              diff (secret and dependency files left out) and a list of changed files go to Gemini; the diff shares
-             the 700KB cap with files. A PR must be checked out first (its checkout is repo). Use with structured;
-             not with proposal.
+             the 700KB cap with files. A PR must be checked out first (its checkout is repo). Use with structured:
+             Gemini must then account for every changed file, and the tool checks that against the change list and
+             the files Gemini read. Not with proposal.
     agy runs in its own home: the user's agy plugins and GEMINI.md never apply; reviewer rules do. Every shared skill
     (~/.claude/skills minus lead-* ones) is available to Gemini, which picks what to read.
       skills      names of shared skills you suggest for this task (manual-only ones included); Gemini may reject
@@ -57,7 +61,11 @@ async def ask_gemini(prompt: str, files: list[str] = [], model: str | None = Non
                   Write your plan before reading its answer, then compare them decision by decision.
     The `[model ...]` tag at the start of the header line adds `denied=N` when the guard refused some of agy's
     attempts, NOT-ISOLATED if agy ignored its own home (the user's plugins and GEMINI.md may then have applied; say
-    so when reporting), and JSON-INVALID when a structured answer did not parse (the raw text follows).
+    so when reporting), and JSON-INVALID when a structured answer did not parse (the raw text follows). A structured
+    base review adds coverage=R/E (files reviewed / files to account for) and COVERAGE-GAP when a file was not
+    accounted for, skipped without a reason, claimed as reviewed though never read (untracked), or cut from a long
+    list; lines under the header name those files (or count the ones cut from the list) and the ones skipped with a
+    reason.
 
     Pick `model` by task (default gemini-4-neon-medium):
       gemini-4-hydrogen-low     classify, extract, short summaries, format conversion
@@ -91,9 +99,11 @@ async def ask_gemini(prompt: str, files: list[str] = [], model: str | None = Non
     except WorkerError as e:
         raise ToolError(str(e))
     denied = out.get("denied") or []
+    cov = out.get("coverage")
     extra = ((f" denied={len(denied)}" if denied else "") + ("" if out.get("isolated") else " NOT-ISOLATED")
-             + (" JSON-INVALID" if (structured or proposal) and out.get("data") is None else ""))
-    return _with_meta(out, extra)
+             + (" JSON-INVALID" if (structured or proposal) and out.get("data") is None else "")
+             + (f" {coverage_tag(cov)}" if cov else ""))
+    return _with_meta(out, extra, "\n".join(coverage_lines(cov)) if cov else "")
 
 
 @server.tool()
