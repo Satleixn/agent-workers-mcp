@@ -96,8 +96,8 @@ $id = '把 id 粘贴在这里'; Get-ChildItem -LiteralPath '<仓库>\logs' -Filt
 - **按文件名和位置拒绝**：`secrets.toml`、各种 `.env`、证书和私钥（`*.pem`、`*.key`、`*.p12`、`*.pfx`、`*.jks`、`id_rsa*` 等）、`credentials.json`、`service_account*.json`、`.netrc`、`.npmrc`、`.pypirc`、`.git-credentials`、`.claude.json`；`.streamlit`、`.ssh`、`.aws`、`.kube`、`.gnupg`、`.azure`、`.gcloud` 目录下的文件；`~/.gemini`、`~/.agent-workers/agy-home` 和本仓库 `logs/` 里的任何文件。
 - **按内容拒绝**：文件内容、提示词、system 提示里出现像 Key 的内容就拒绝。包括各家 Key 和令牌的格式、JWT、`Bearer` 长串、私钥块、带密码的连接串、`xxx_api_key = "长串"` 和 `.env`/YAML 里的无引号写法。变量名以 `_path`、`_file`、`_dir`、`_url`、`_name` 结尾的赋值不算（它们存的是位置）。报错只说类型和行号。
 - **Gemini 只读**：每次调用都在临时目录装上守门钩子 `agy_guard.py`。它只放行工作区内、通过上面检查的 `read_file`（钩子自己在 `.agents/guard` 和 `.agents/hooks.json` 里的文件除外），只有 `structured` 和 `proposal` 调用时才额外放行 `finish`：agy 用它交回结果。执行命令、写文件、访问网页等一律拒绝；钩子自己出错也拒绝。仅靠 `--mode plan` 和空临时目录并不够：实测 agy 仍能读到工作区外的文件，所以需要钩子。
-- **与你自己的 agy 隔离**：agy 以 `--gemini_dir ~/.agent-workers/agy-home` 运行。这个 home 里没有插件，`GEMINI.md` 就是 `reviewer_rules.md`，所以你的 agy 插件、skill 和 `GEMINI.md` 都不会作用于这些调用，它们也不再和你自己的会话共用 agy 的对话数据库。登录不受影响（agy 把它存在系统钥匙串里）。`--gemini_dir` 没有公开文档（在 agy 1.5.14 上实测；print 模式下 `GEMINI_HOME` 环境变量无效），所以每次调用都会检查 agy 是否真的用了这个 home，没用上就标 `NOT-ISOLATED`。
-- **不会误走付费 API**：传给 agy 的环境变量去掉了所有名字里带 key、token、secret、password、credential 的变量。每次调用还通过 `--settings` 强制设定 `useG1Credits: false`（订阅额度用完后不改用付费 AI credits）和 `modelProvider: ""`（不直连 Gemini API）。这些设定只对本工具的调用生效，不写入你的 agy 设置。斜杠命令也已禁用。
+- **与你自己的 agy 隔离**：agy 以 `--gemini_dir ~/.agent-workers/agy-home` 运行。这个 home 里没有插件，`GEMINI.md` 就是 `reviewer_rules.md`，所以你的 agy 插件、skill 和 `GEMINI.md` 都不会作用于这些调用，它们也不再和你自己的会话共用 agy 的对话数据库。agy 把登录存在系统钥匙串里时，登录不受影响；在 Linux 服务器上，登录可能存在这个 home 里的文件中（见“常见问题”）。`--gemini_dir` 没有公开文档（在 agy 1.5.14 上实测；print 模式下 `GEMINI_HOME` 环境变量无效），所以每次调用都会检查 agy 是否真的用了这个 home，没用上就标 `NOT-ISOLATED`。
+- **不会误走付费 API**：传给 agy 的环境变量去掉了所有名字里带 key、token、secret、password、credential 的变量（`AGY_CLI_FORCE_FILE_TOKEN_STORAGE` 除外，它只是开关，不含密钥）。每次调用还通过 `--settings` 强制设定 `useG1Credits: false`（订阅额度用完后不改用付费 AI credits）和 `modelProvider: ""`（不直连 Gemini API）。这些设定只对本工具的调用生效，不写入你的 agy 设置。斜杠命令也已禁用。
 - **`base` 审查时的 git**：以 `--no-ext-diff --no-textconv` 和 `core.fsmonitor=false` 运行，仓库配置里的外部 diff 工具和文本转换程序都不会执行。clean 过滤器（例如 git-lfs）仍然生效：它来自你自己的 git 配置，clone 不会带来，关掉反而会让 LFS 文件的 diff 出错。所以只对 `.git/config` 可信的仓库用 `base`，就像你自己在里面运行 `git diff` 之前一样。
 - **哪些仓库可以发**：由你的 CLAUDE.md 决定（见 snippet 的 Privacy 一行）。代码只守密钥这条底线，不限制目录。
 
@@ -119,6 +119,7 @@ $id = '把 id 粘贴在这里'; Get-ChildItem -LiteralPath '<仓库>\logs' -Filt
 | 新建或修改了子代理文件，没生效 | 子代理只在会话启动时加载，开新会话 |
 | Gemini 报找不到 agy | 在终端运行 `agy --version`；不行就重装 Antigravity CLI |
 | Gemini 报登录或权限问题 | 在终端运行 `agy`，按提示用 Google 账号重新登录 |
+| Linux 服务器上，SSH 里正常，从 cron 等非 SSH 环境启动时 Gemini 报登录问题 | agy 在 SSH 里从自己 home 的文件读登录信息，在别处可能去找系统钥匙串，结果找不到。在 `~/.claude.json` 的 `mcpServers.workers` 里设 `"env": {"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "true"}`，然后重启 Claude（这个开关没有公开文档，在 agy 1.5.32 上实测）。登录文件只对所在的 home 有效，仍然失败就登录本工具的 home：`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy --gemini_dir="$HOME/.agent-workers/agy-home"` |
 | `failed to start conversation` | agy 偶发的本地启动问题，发生在调用模型之前，不耗额度。脚本会自动重试一次 |
 | `print timeout … the response is partial` | 超过时间上限。先看日志里的 `agy_transcript`：长时间空档之后跟着一步 `ERROR_MESSAGE`，说明是网络断了，可以重试一次。否则换小一档模型或拆分材料，因为耗时主要在思考上 |
 | `prompt too long for the Windows command line` | 提示词超过约 3.2 万字符。把材料写进文件，用 `files` 传 |
