@@ -1,0 +1,4 @@
+# Git-ignored local files that Claude Code copies into new worktrees
+CLAUDE.local.md
+docs/PROJECT_MEMORY.md
+.claude/settings.local.json

@@ -10,3 +10,8 @@ logs/
 # claude-md-snippet.md, porting.md) are tracked and stay so (ignore rules skip tracked files);
 # add a new public file here with `git add -f`
 docs/
+
+# Local Claude Code instructions and settings; .worktreeinclude copies them into new worktrees
+# (docs/PROJECT_MEMORY.md is already covered by docs/ above)
+/CLAUDE.local.md
+/.claude/settings.local.json
