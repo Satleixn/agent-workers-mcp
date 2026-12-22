@@ -157,6 +157,9 @@ MAX_CMDLINE_CHARS = 32_000
 # Environment variables agy never needs. Dropping them keeps our DeepSeek key away from it, and keeps a
 # future GEMINI_API_KEY / GOOGLE_API_KEY from steering it to the paid API instead of the subscription.
 _SECRET_ENV = re.compile(r"(?i)api_?key|token|secret|password|credential|^GOOGLE_(?:GENAI|CLOUD)_")
+# Not a secret despite its name: "true" makes agy read its sign-in from a file in its home instead of the OS keyring,
+# which a Linux server started outside SSH (cron) needs (undocumented; tested with agy 1.5.32 on 2026-12-17).
+_KEEP_ENV = {"AGY_CLI_FORCE_FILE_TOKEN_STORAGE"}
 # Per-run settings (never saved): keep agy on the subscription even if the user's own agy settings say otherwise.
 # useG1Credits would spend paid AI credits once the plan quota runs out; modelProvider "gemini" would call the
 # paid Gemini API with GEMINI_API_KEY.
@@ -243,7 +246,7 @@ def _run_agy_once(args: list[str], cwd: str, cancel: Cancel | None = None, wait_
     if len(subprocess.list2cmdline(cmd)) > MAX_CMDLINE_CHARS:
         raise WorkerError(f"prompt too long for the Windows command line (limit about {MAX_CMDLINE_CHARS} "
                           "characters); put the material in files instead")
-    env = {k: v for k, v in os.environ.items() if not _SECRET_ENV.search(k)}
+    env = {k: v for k, v in os.environ.items() if k in _KEEP_ENV or not _SECRET_ENV.search(k)}
     with _agy_lock if lock else contextlib.nullcontext():
         if cancel is not None and cancel.cancelled:
             raise WorkerError("cancelled before agy started")
